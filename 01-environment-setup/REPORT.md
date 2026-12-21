@@ -3,7 +3,7 @@
 | Field | Details |
 | :--- | :--- |
 | Status | In progress — verification pending |
-| Last updated | 2026-12-20 |
+| Last updated | 2026-12-21 |
 | GCP network | `lab-vpc` — `10.10.10.0/24` |
 | GCP region / zone | `europe-central2` / `europe-central2-a` |
 | Active Directory domain | `office.local` |
@@ -15,7 +15,7 @@ This stage sets up an isolated, enterprise-style lab in Google Cloud Platform (G
 
 The administrator's public IP is intentionally not included in this report. Restrict management access to the authorized `/32` address or to Identity-Aware Proxy (IAP), as appropriate.
 
-Five planned screenshots are embedded beside the relevant topics below. Add the image files to the `images/` folder when ready. Sysmon screenshots are intentionally omitted for now.
+Eight screenshots are embedded beside the relevant topics below.
 
 ## 2. Network topology
 
@@ -108,29 +108,118 @@ If real names were used for test accounts, redact personal information before sh
 
 ## 5. Sysmon and Wazuh agent
 
-Sysmon is intended to run on `dc-01`, `fs-01`, and `ws-01`, writing to the `Microsoft-Windows-Sysmon/Operational` event channel. The supplied notes do not identify the Sysmon build or configuration source. Sysmon screenshots are not included at this stage; the report can be extended with Sysmon details later.
+### Overview and telemetry scope
 
-One Windows endpoint's Wazuh agent log recorded the following message on 2026-12-20 at 13:12:13 and 13:13:53:
+**Sysmon** (System Monitor) is deployed and running across all three Windows hosts in the `office.local` (`OFFICE`) domain: `dc-01`, `fs-01`, and `ws-01`. Installed on `2026-12-20`, it writes detailed endpoint activity to the `Microsoft-Windows-Sysmon/Operational` event channel, extending native Windows logs with process, network, file, registry, and DNS visibility for centralized monitoring in Stage 02 (`02-wazuh-siem`).
 
-```text
-INFO: (1951): Analyzing event log: 'Microsoft-Windows-Sysmon/Operational'
+Key Sysmon event IDs relevant to Active Directory and workstation monitoring:
+
+| Event ID | Category | Security monitoring use |
+| :--- | :--- | :--- |
+| `1` | Process creation | Inspect command lines, parent processes, integrity levels, and file hashes |
+| `3` | Network connection | Link outbound and internal connections to the initiating process |
+| `10` | Process access | Investigate unexpected access to sensitive processes |
+| `11` | File creation | Spot newly written executables, scripts, and staging artifacts |
+| `12`, `13`, `14` | Registry events | Track persistence changes across keys and values |
+| `22` | DNS query | Correlate domain lookups with the originating process |
+
+### Deployment and configuration summary
+
+| Field | Details |
+| :--- | :--- |
+| Deployment date | `2026-12-20` |
+| Target hosts | `dc-01` (`dc-01.office.local`), `fs-01`, `ws-01` |
+| Deployment method | Local install on `dc-01`; PowerShell Remoting rollout from `dc-01` to `fs-01` and `ws-01` |
+| Staging directory | `C:\Tools\Sysmon\` |
+| Binary and version | `C:\Tools\Sysmon\Sysmon64.exe` (`15.31.0.0`) |
+| Windows service and driver | Service `Sysmon64` (`Running`) / driver `SysmonDrv` |
+| Event channel | `Microsoft-Windows-Sysmon/Operational` |
+| Configuration file | `C:\Tools\Sysmon\sysmonconfig.xml` |
+| Configuration source | [SwiftOnSecurity/sysmon-config](https://github.com/SwiftOnSecurity/sysmon-config) (Version `74`, `2021-07-08`, CC BY 4.0) |
+| Active rule schema | `4.50` |
+| Key active options | Hashing: `MD5,SHA256,IMPHASH`; Network connection: `enabled`; DNS lookup: `enabled`; CRL checking: `enabled`; Image loading: `disabled`; Archive directory: `-` |
+
+### Deployment script
+
+The rollout was executed from `dc-01` using a PowerShell script. If the `Sysmon64` service already exists, the script reloads `sysmonconfig.xml` (`-c`); otherwise, it installs Sysmon with EULA acceptance (`-accepteula -i`). It then copies the binary and configuration to `fs-01` and `ws-01` over PowerShell Remoting (`New-PSSession`, `Copy-Item -ToSession`, and `Invoke-Command`) and applies the same logic remotely. The existing-service branch updates the configuration; it does not upgrade the installed Sysmon binary:
+
+```powershell
+# Install or update configuration locally on dc-01
+if (Get-Service Sysmon64 -ErrorAction SilentlyContinue) {
+    & "C:\Tools\Sysmon\Sysmon64.exe" -c "C:\Tools\Sysmon\sysmonconfig.xml"
+} else {
+    & "C:\Tools\Sysmon\Sysmon64.exe" -accepteula -i "C:\Tools\Sysmon\sysmonconfig.xml"
+}
+
+# Copy files and install/update remotely on fs-01 and ws-01
+foreach ($target in @("fs-01", "ws-01")) {
+    Write-Host "=== Deploying to $target ===" -ForegroundColor Cyan
+    $s = New-PSSession -ComputerName $target
+    Invoke-Command -Session $s -ScriptBlock {
+        New-Item -Path "C:\Tools\Sysmon" -ItemType Directory -Force | Out-Null
+    }
+    Copy-Item -Path "C:\Tools\Sysmon\Sysmon64.exe", "C:\Tools\Sysmon\sysmonconfig.xml" `
+              -Destination "C:\Tools\Sysmon\" -ToSession $s -Force
+    Invoke-Command -Session $s -ScriptBlock {
+        if (Get-Service Sysmon64 -ErrorAction SilentlyContinue) {
+            & "C:\Tools\Sysmon\Sysmon64.exe" -c "C:\Tools\Sysmon\sysmonconfig.xml"
+        } else {
+            & "C:\Tools\Sysmon\Sysmon64.exe" -accepteula -i "C:\Tools\Sysmon\sysmonconfig.xml"
+        }
+    }
+    Remove-PSSession $s
+}
 ```
 
-This is partial evidence only: the host is not identified, and the other two endpoints still need verification.
+### Per-host status and service verification
 
-## 6. Verification status
+| Host | Role | Deployment method | Installed date | Sysmon version | Service status | Collection pipeline |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `dc-01` | Domain controller (`office.local`, Windows Server 2022 build `20348`) | Local execution | `2026-12-20` | `15.31.0.0` | `Sysmon64` (`Running`) | Wazuh agent (`default` group) → `siem-01` (`10.10.10.20`) |
+| `fs-01` | File server (`FinanceDocs` SMB share) | PowerShell Remoting from `dc-01` | `2026-12-20` | `15.31.0.0` | `Sysmon64` (`Running`) | Wazuh agent (`default` group) → `siem-01` (`10.10.10.20`) |
+| `ws-01` | Domain-joined workstation | PowerShell Remoting from `dc-01` | `2026-12-20` | `15.31.0.0` | `Sysmon64` (`Running`) | Wazuh agent (`default` group) → `siem-01` (`10.10.10.20`) |
 
-The stage remains **In progress — verification pending**. Screenshots provide partial evidence for some items, but the checks below still need to be completed.
+The remote inventory from `dc-01` confirmed `Sysmon64` (`Running`, version `15.31.0.0`) on all three hosts. The accompanying configuration output shows the `SysmonDrv` driver, rule schema `4.50`, and the active options listed above; collect equivalent output from each host to confirm that their configurations match:
 
-| Check | Status | Suggested verification |
+![Sysmon service status across dc-01, fs-01, and ws-01, version 15.31.0.0, and active configuration](images/06-sysmon-service-config.jpg)
+
+### Operational event generation
+
+In Event Viewer on `dc-01.office.local`, the `Microsoft-Windows-Sysmon/Operational` channel displayed `3,705` events, with `5` new events available. The latest visible entries were timestamped `2026-12-21 12:14:35 PM` (as displayed in Event Viewer). The list includes Event IDs `1` (`Process Create`), `3` (`Network connection detected`), `11` (`File created`), and `22` (`DNS query`).
+
+In a separate inspection, an Event ID `1` entry from `2026-12-21 11:46:40.252 UTC` showed the following details, which are not visible in the attached Event Viewer screenshot:
+
+- **Process lineage:** `ParentImage: C:\Tools\Sysmon\Sysmon64.exe` (`"C:\Tools\Sysmon\Sysmon64.exe" -c`) spawning `C:\Windows\System32\conhost.exe`
+- **Security context:** `User: OFFICE\Administrator`, `IntegrityLevel: High`, with unique `ProcessGuid`, `ParentProcessGuid`, and `LogonGuid` values
+- **Cryptographic hashes:** both `SHA256` and `IMPHASH` recorded per the active configuration
+
+![Windows Event Viewer on dc-01.office.local showing the Sysmon Operational channel and recent events](images/07-sysmon-event-viewer.jpg)
+
+### Centralized Wazuh agent collection
+
+Windows event collection is managed centrally through the `default` group configuration (`agent.conf`) on the Wazuh server. Both Sysmon and PowerShell Operational channels are collected in `eventchannel` format:
+
+```xml
+<agent_config os="Windows">
+  <localfile>
+    <location>Microsoft-Windows-Sysmon/Operational</location>
+    <log_format>eventchannel</log_format>
+  </localfile>
+  <localfile>
+    <location>Microsoft-Windows-PowerShell/Operational</location>
+    <log_format>eventchannel</log_format>
+  </localfile>
+</agent_config>
+```
+
+Querying `C:\Program Files (x86)\ossec-agent\ossec.log` across all three Windows hosts via PowerShell Remoting confirmed that each agent was monitoring the Sysmon event channel:
+
+| Host | Log lines and timestamps | Message |
 | :--- | :--- | :--- |
-| VPC, subnet, and static IP `10.10.10.20` | Partially evidenced; confirm static reservation | `gcloud compute addresses list`; `gcloud compute instances list` |
-| Firewall rules, allowed sources, and target tags | Partially evidenced; source and target details need confirmation | `gcloud compute firewall-rules list --filter="network:lab-vpc"` |
-| AD health, domain membership, and DNS | Partially evidenced; verify health and DNS | `Get-ADDomain`; `Get-ADComputer -Filter *`; `Test-ComputerSecureChannel -Verbose` |
-| SMB share and access from `ws-01` | Share is evidenced; access test is pending | `Get-SmbShare`; test access from `ws-01` |
-| Sysmon service and version on all Windows hosts | Pending | `Get-Service Sysmon*`; `(Get-Item "C:\Windows\Sysmon64.exe").VersionInfo.FileVersion`; `C:\Windows\Sysmon64.exe -c` |
-| Recent Sysmon events on all Windows hosts | Pending | `Get-WinEvent -LogName 'Microsoft-Windows-Sysmon/Operational' -MaxEvents 5` |
-| Connectivity to Wazuh ports from all Windows hosts | Pending | `Test-NetConnection 10.10.10.20 -Port 1515` and repeat for port `1514` |
-| Wazuh agent reading the Sysmon channel on all Windows hosts | Partial on one unidentified host | `Select-String -Path "C:\Program Files (x86)\ossec-agent\ossec.log" -Pattern "Sysmon"` |
+| `dc-01` | Line `187` — `2026-12-20 13:15:28`; line `415` — `2026-12-21 11:24:06` | `wazuh-agent: INFO: (1951): Analyzing event log: 'Microsoft-Windows-Sysmon/Operational'.` |
+| `fs-01` | Line `223` — `2026-12-20 13:16:48`; line `411` — `2026-12-21 11:24:08` | `wazuh-agent: INFO: (1951): Analyzing event log: 'Microsoft-Windows-Sysmon/Operational'.` |
+| `ws-01` | Line `222` — `2026-12-20 13:13:53`; line `452` — `2026-12-21 11:24:08` | `wazuh-agent: INFO: (1951): Analyzing event log: 'Microsoft-Windows-Sysmon/Operational'.` |
 
-Record the command output or attach evidence for each check before changing its status. For screenshots, redact public IP addresses and other sensitive details before publishing.
+These messages confirm channel monitoring by the agents; they do not, on their own, prove that individual events reached or were indexed by the Wazuh server.
+
+![Wazuh agent logs across dc-01, fs-01, and ws-01 confirming active monitoring of the Sysmon event channel](images/08-ossec-log-sysmon.jpg)
